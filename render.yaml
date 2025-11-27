@@ -1,0 +1,10 @@
+services:
+  - type: worker         # Ou "worker" se não for web API, apenas script
+    name: extrator_imagens
+    env: python
+    plan: starter     # ou free, ou o plano que preferir
+    region: oregon    # ajuste se quiser outra região
+    buildCommand: ""  # Com Docker, deixe em branco
+    startCommand: ""  # Com Docker, deixe em branco
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
