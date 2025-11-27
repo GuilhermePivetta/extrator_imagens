@@ -52,6 +52,10 @@ baixados_path = os.path.join(raiz_fonte, "baixados.txt")
 # Arquivo com IDs que deram erro
 erros_path = os.path.join(raiz_fonte, "erros_download.txt")
 
+# Intervalo para enviar backups parciais (checkpoint)
+# Ex: CHECKPOINT_INTERVAL=5000 no Render
+CHECKPOINT_INTERVAL = int(os.getenv("CHECKPOINT_INTERVAL", "5000"))
+
 # =========================
 # Validações de ambiente
 # =========================
@@ -123,6 +127,57 @@ def obter_cookies():
         raise RuntimeError(f"Erro ao iniciar Selenium: {e}")
 
 
+def enviar_checkpoint(s3, caminho_log, run_prefix, processados):
+    """
+    Envia cópias parciais do log, baixados.txt e erros_download.txt
+    para o S3, com nomes organizados usando o prefixo da execução
+    e a quantidade de IDs processados.
+    """
+    # Ex: 20251127-031500_image-download-log_ids_ckpt_000500.txt
+    sufixo = f"{run_prefix}_ckpt_{processados:06d}"
+
+    try:
+        # Log parcial
+        if os.path.exists(caminho_log):
+            base, ext = os.path.splitext(os.path.basename(caminho_log))
+            key_log = f"logs/{sufixo}{ext or '.txt'}"
+            with open(caminho_log, "rb") as f:
+                s3.put_object(
+                    Bucket=S3_BUCKET_NAME,
+                    Key=key_log,
+                    Body=f,
+                    ContentType="text/plain"
+                )
+            print(f"📤 Checkpoint de log enviado para o S3: {key_log}", flush=True)
+            logging.info(f"📤 Checkpoint de log enviado para o S3: {key_log}")
+
+        # baixados.txt parcial
+        if os.path.exists(baixados_path):
+            key_baixados = f"controle/{sufixo}_baixados.txt"
+            s3.upload_file(
+                baixados_path,
+                S3_BUCKET_NAME,
+                key_baixados
+            )
+            print(f"📤 Checkpoint de baixados enviado para o S3: {key_baixados}", flush=True)
+            logging.info(f"📤 Checkpoint de baixados enviado para o S3: {key_baixados}")
+
+        # erros_download.txt parcial
+        if os.path.exists(erros_path):
+            key_erros = f"controle/{sufixo}_erros.txt"
+            s3.upload_file(
+                erros_path,
+                S3_BUCKET_NAME,
+                key_erros
+            )
+            print(f"📤 Checkpoint de erros enviado para o S3: {key_erros}", flush=True)
+            logging.info(f"📤 Checkpoint de erros enviado para o S3: {key_erros}")
+
+    except Exception as e:
+        print(f"⚠️ Falha ao enviar checkpoint (parcial) para o S3: {e}", flush=True)
+        logging.error(f"⚠️ Falha ao enviar checkpoint (parcial) para o S3: {e}")
+
+
 def main():
     # Sempre sobrescrever o ids_imagens.txt da pasta persistente
     # com a versão que veio da imagem (/app/files)
@@ -155,6 +210,10 @@ def main():
         datefmt="%Y-%m-%d %H:%M:%S"
     )
 
+    # Prefixo da execução para organizar checkpoints
+    run_prefix, _ = os.path.splitext(os.path.basename(caminho_log))
+    print(f"🧾 Prefixo desta execução: {run_prefix}", flush=True)
+
     # Carregar IDs alvo e IDs já baixados
     ids_alvo = carregar_lista(IDS_INPUT_PATH)
     baixados_set = carregar_lista(baixados_path)
@@ -164,10 +223,12 @@ def main():
     print(f"Total de IDs no arquivo: {len(ids_alvo)}", flush=True)
     print(f"Total de IDs já baixados: {len(baixados_set)}", flush=True)
     print(f"Total de IDs novos para baixar: {len(ids_para_baixar)}", flush=True)
+    print(f"Checkpoint a cada: {CHECKPOINT_INTERVAL} IDs", flush=True)
 
     logging.info(f"Total de IDs no arquivo: {len(ids_alvo)}")
     logging.info(f"Total de IDs já baixados: {len(baixados_set)}")
     logging.info(f"Total de IDs novos para baixar: {len(ids_para_baixar)}")
+    logging.info(f"Checkpoint a cada: {CHECKPOINT_INTERVAL} IDs")
 
     if not ids_para_baixar:
         print("Nada novo para baixar. Encerrando.", flush=True)
@@ -188,6 +249,7 @@ def main():
     total_tentativas = len(ids_para_baixar)
     total_sucesso = 0
     total_erro = 0
+    processados = 0  # sucesso + erro (usado para checkpoints)
 
     for nome_arquivo in ids_para_baixar:
 
@@ -211,18 +273,21 @@ def main():
                 )
 
                 total_sucesso += 1
-                restantes = total_tentativas - total_sucesso
+                processados += 1
+                restantes = total_tentativas - processados
 
                 print(f"Arquivo enviado para o S3: {nome_arquivo}", flush=True)
                 print(
-                    f"Progresso: {total_sucesso}/{total_tentativas} enviados. "
+                    f"Progresso: {processados}/{total_tentativas} processados "
+                    f"({total_sucesso} sucesso, {total_erro} erro). "
                     f"Restantes: {restantes}",
                     flush=True
                 )
 
                 logging.info(f"Arquivo enviado para o S3: {nome_arquivo}")
                 logging.info(
-                    f"Progresso: {total_sucesso}/{total_tentativas} enviados. "
+                    f"Progresso: {processados}/{total_tentativas} processados "
+                    f"({total_sucesso} sucesso, {total_erro} erro). "
                     f"Restantes: {restantes}"
                 )
 
@@ -240,6 +305,7 @@ def main():
                 )
                 append_erro(erros_path, nome_arquivo, erro)
                 total_erro += 1
+                processados += 1
 
         except Exception as e:
             erro = f"Exception: {str(e)}"
@@ -247,12 +313,23 @@ def main():
             print(f"❌ Erro ao processar {nome_arquivo}: {erro}", flush=True)
             append_erro(erros_path, nome_arquivo, erro)
             total_erro += 1
+            processados += 1
 
         finally:
             if "resposta" in locals():
                 resposta.close()
                 del resposta
                 gc.collect()
+
+        # Enviar checkpoint periódico
+        if (
+            CHECKPOINT_INTERVAL > 0
+            and processados > 0
+            and processados % CHECKPOINT_INTERVAL == 0
+        ):
+            print(f"💾 Enviando checkpoint após {processados} IDs processados...", flush=True)
+            logging.info(f"💾 Enviando checkpoint após {processados} IDs processados...")
+            enviar_checkpoint(s3, caminho_log, run_prefix, processados)
 
     # Resumo final
     print("🟡 Execução finalizada.", flush=True)
@@ -268,7 +345,7 @@ def main():
     logging.info(f"Total de sucessos (enviados ao S3): {total_sucesso}")
     logging.info(f"Total de erros: {total_erro}")
 
-    # Enviar log ao S3
+    # Enviar log final ao S3 (como antes)
     try:
         with open(caminho_log, "rb") as f:
             s3.put_object(
@@ -277,13 +354,13 @@ def main():
                 Body=f,
                 ContentType="text/plain"
             )
-        print(f"📤 Log enviado para o S3: logs/{os.path.basename(caminho_log)}", flush=True)
-        logging.info(f"📤 Log enviado para o S3: logs/{os.path.basename(caminho_log)}")
+        print(f"📤 Log final enviado para o S3: logs/{os.path.basename(caminho_log)}", flush=True)
+        logging.info(f"📤 Log final enviado para o S3: logs/{os.path.basename(caminho_log)}")
     except Exception as e:
-        print(f"⚠️ Falha ao enviar log para o S3: {e}", flush=True)
-        logging.error(f"⚠️ Falha ao enviar log para o S3: {e}")
+        print(f"⚠️ Falha ao enviar log final para o S3: {e}", flush=True)
+        logging.error(f"⚠️ Falha ao enviar log final para o S3: {e}")
 
-    # Enviar arquivos de controle (baixados.txt e erros_download.txt) para o S3
+    # Enviar arquivos de controle finais (baixados.txt e erros_download.txt) para o S3
     try:
         if os.path.exists(baixados_path):
             s3.upload_file(
@@ -292,12 +369,12 @@ def main():
                 f"controle/{os.path.basename(baixados_path)}"
             )
             print(
-                f"📤 Arquivo de controle enviado para o S3: "
+                f"📤 Arquivo de controle final enviado para o S3: "
                 f"controle/{os.path.basename(baixados_path)}",
                 flush=True
             )
             logging.info(
-                f"📤 Arquivo de controle enviado para o S3: "
+                f"📤 Arquivo de controle final enviado para o S3: "
                 f"controle/{os.path.basename(baixados_path)}"
             )
 
@@ -308,18 +385,18 @@ def main():
                 f"controle/{os.path.basename(erros_path)}"
             )
             print(
-                f"📤 Arquivo de erros enviado para o S3: "
+                f"📤 Arquivo de erros final enviado para o S3: "
                 f"controle/{os.path.basename(erros_path)}",
                 flush=True
             )
             logging.info(
-                f"📤 Arquivo de erros enviado para o S3: "
+                f"📤 Arquivo de erros final enviado para o S3: "
                 f"controle/{os.path.basename(erros_path)}"
             )
 
     except Exception as e:
-        print(f"⚠️ Falha ao enviar arquivos de controle para o S3: {e}", flush=True)
-        logging.error(f"⚠️ Falha ao enviar arquivos de controle para o S3: {e}")
+        print(f"⚠️ Falha ao enviar arquivos de controle finais para o S3: {e}", flush=True)
+        logging.error(f"⚠️ Falha ao enviar arquivos de controle finais para o S3: {e}")
 
 
 if __name__ == "__main__":
